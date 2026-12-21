@@ -1,0 +1,258 @@
+"""
+ALL-IN-ONE PHISHING DETECTION SYSTEM
+Author: Abubakar Shaikh
+
+Defensive, offline heuristic scanner. It does not visit URLs, execute files,
+or upload scanned content. A risk score is an indicator, not a verdict.
+"""
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
+from pathlib import Path
+from urllib.parse import urlsplit
+from email import policy
+from email.parser import Parser
+import hashlib, ipaddress, json, re
+from datetime import datetime, timezone
+
+APP_NAME = "All-in-One Phishing Detection System"
+MAX_FILE_SIZE = 200 * 1024 * 1024
+MAX_TEXT_SIZE = 1_000_000
+TEXT_EXTS = {".txt", ".eml", ".csv", ".log", ".html", ".htm", ".json", ".xml", ".md"}
+RISKY_EXTS = {".exe", ".scr", ".bat", ".cmd", ".com", ".ps1", ".vbs", ".js", ".jse", ".jar", ".msi", ".hta", ".reg"}
+SHORTENERS = {"bit.ly", "tinyurl.com", "t.co", "is.gd", "cutt.ly", "rb.gy", "ow.ly"}
+RISKY_TLDS = {"zip", "mov", "click", "top", "work", "country", "gq", "tk", "ml", "cf", "ga"}
+URL_RE = re.compile(r"""(?i)\b(?:https?://|www\.)[^\s<>"']+""")
+EMAIL_RE = re.compile(r"(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b")
+RULES = {
+    "Urgent / pressure wording": (["act now", "immediately", "urgent", "account suspended", "account locked", "verify now", "final warning", "within 24 hours", "unusual activity"], 10),
+    "Credential-related wording": (["password", "one-time password", "one time password", "otp", "verification code", "security code", "pin", "login details", "bank details", "card number", "recovery phrase"], 12),
+    "Payment request wording": (["wire transfer", "gift card", "send money", "payment required", "processing fee", "pay immediately", "crypto wallet"], 15),
+    "Unexpected prize wording": (["you have won", "claim your prize", "lottery winner", "free gift", "cash reward", "congratulations winner"], 12),
+}
+
+def unique(items):
+    return list(dict.fromkeys(items))
+
+def risk(score):
+    return "HIGH" if score >= 60 else "MEDIUM" if score >= 30 else "LOW"
+
+def report(kind, subject, findings, score, details=None):
+    return {
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "scan_type": kind, "subject": subject, "risk": risk(score),
+        "score": min(100, score),
+        "findings": unique(findings) or ["No configured warning indicators were found."],
+        "recommendations": [
+            "Verify the sender or website using a trusted contact method obtained independently.",
+            "Never share passwords, OTPs, PINs, recovery codes, or banking details.",
+            "Do not open unexpected attachments or enter credentials from unsolicited links.",
+            "Keep your operating system, browser, and security software updated."
+        ],
+        "limitations": "Heuristic screening only. LOW does not guarantee safety; HIGH does not prove maliciousness. URLs are not visited and files are not executed.",
+        "details": details or {}
+    }
+
+def extract_urls(text):
+    found = []
+    for item in URL_RE.findall(text or ""):
+        item = item.rstrip(".,;:!?)]}")
+        if item.lower().startswith("www."):
+            item = "http://" + item
+        found.append(item)
+    return unique(found)
+
+def scan_url(raw):
+    raw = (raw or "").strip()
+    if not raw:
+        return report("URL", "(empty)", ["No URL was provided."], 0)
+    findings, score = [], 0
+    candidate = raw if "://" in raw else "http://" + raw
+    try:
+        parsed = urlsplit(candidate)
+        host = (parsed.hostname or "").lower().strip(".")
+        if not host:
+            findings.append("Could not parse a hostname."); score += 20
+        else:
+            try:
+                ipaddress.ip_address(host)
+                findings.append("Hostname is a numeric IP address."); score += 25
+            except ValueError:
+                pass
+            if parsed.scheme.lower() != "https":
+                findings.append("URL does not use HTTPS."); score += 10
+            if parsed.username or parsed.password or "@" in parsed.netloc:
+                findings.append("URL contains user-information or @ syntax that may disguise its destination."); score += 25
+            if host in SHORTENERS:
+                findings.append("URL-shortening domain obscures the final destination."); score += 15
+            if host.startswith("xn--") or ".xn--" in host:
+                findings.append("Domain contains punycode; inspect for lookalike characters."); score += 20
+            if host.count("-") >= 3:
+                findings.append("Hostname contains several hyphens; check for impersonation."); score += 10
+            if len(host) > 45:
+                findings.append("Hostname is unusually long."); score += 10
+            tld = host.rsplit(".", 1)[-1] if "." in host else ""
+            if tld in RISKY_TLDS:
+                findings.append(f"Top-level domain .{tld} is sometimes associated with abuse; this alone is not proof."); score += 10
+            if re.search(r"(login|verify|secure|account|update|wallet|bank)", host):
+                findings.append("Hostname uses account/security wording; verify it is the genuine organization domain."); score += 10
+            if len(parsed.path) > 100:
+                findings.append("URL path is unusually long."); score += 5
+    except ValueError:
+        findings.append("URL format is malformed."); score += 20
+    return report("URL", raw, findings, score)
+
+def scan_text(text, kind="Message"):
+    text = text or ""
+    findings, score = [], 0
+    low = text.lower()
+    for label, (terms, points) in RULES.items():
+        for term in terms:
+            if term in low:
+                findings.append(f"{label}: “{term}”."); score += points
+    urls = extract_urls(text)
+    if urls:
+        findings.append(f"Contains {len(urls)} link(s); inspect destinations before opening.")
+        score += min(15, 5 * len(urls))
+        for url in urls:
+            ur = scan_url(url)
+            if ur["score"] >= 20:
+                findings.append(f"URL warning ({url}): " + "; ".join(ur["findings"][:2]))
+                score += min(20, ur["score"] // 2)
+    if re.search(r"(?i)\b(dear customer|dear user|valued customer)\b", text):
+        findings.append("Generic greeting may be used in bulk messages."); score += 5
+    if re.search(r"(?i)\b(otp|password|verification code)\b.{0,45}\b(reply|send|share|provide)\b", text):
+        findings.append("Text appears to ask the recipient to send a credential or verification code."); score += 20
+    return report(kind, text[:160], findings, score, {"urls_found": urls})
+
+def scan_email(raw):
+    try:
+        msg = Parser(policy=policy.default).parsestr(raw or "")
+    except Exception:
+        return scan_text(raw, "Email")
+    findings, score = [], 0
+    sender, reply = str(msg.get("From", "")), str(msg.get("Reply-To", ""))
+    subject = str(msg.get("Subject", "(no subject)"))
+    auth = str(msg.get("Authentication-Results", "")).lower()
+    fa, ra = EMAIL_RE.findall(sender), EMAIL_RE.findall(reply)
+    if not sender:
+        findings.append("No From header found; include full email headers for better review."); score += 5
+    if fa and ra and fa[0].rsplit("@", 1)[-1].lower() != ra[0].rsplit("@", 1)[-1].lower():
+        findings.append("Reply-To domain differs from From domain."); score += 25
+    if auth:
+        for method in ("spf", "dkim", "dmarc"):
+            if re.search(rf"\b{method}=fail\b", auth):
+                findings.append(f"Authentication-Results reports {method.upper()} failure."); score += 20
+            elif re.search(rf"\b{method}=pass\b", auth):
+                findings.append(f"Authentication-Results reports {method.upper()} pass (not a guarantee of safety).")
+    else:
+        findings.append("No Authentication-Results header supplied; SPF/DKIM/DMARC could not be assessed."); score += 3
+    body = msg.get_body(preferencelist=("plain",))
+    try:
+        body_text = body.get_content() if body else str(msg.get_payload(decode=False))
+    except Exception:
+        body_text = str(msg.get_payload(decode=False))
+    body_report = scan_text(body_text, "Email body")
+    findings.extend(body_report["findings"]); score += body_report["score"]
+    return report("Email", subject, findings, score, {
+        "from": sender or "(not supplied)", "reply_to": reply or "(not supplied)",
+        "subject": subject, "authentication_results": auth or "(not supplied)",
+        "body_urls": body_report["details"].get("urls_found", [])
+    })
+
+def scan_file(path):
+    p = Path(path)
+    try:
+        if not p.is_file():
+            raise ValueError("Selected path is not a regular file.")
+        size = p.stat().st_size
+        if size > MAX_FILE_SIZE:
+            raise ValueError("File exceeds the 200 MB scan limit.")
+        digest = hashlib.sha256()
+        with p.open("rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                digest.update(chunk)
+        ext, findings, score = p.suffix.lower(), [], 0
+        if ext in RISKY_EXTS:
+            findings.append(f"Executable/script extension detected: {ext}. Do not run unexpected files."); score += 25
+        if re.search(r"\.(pdf|docx?|xlsx?|jpg|jpeg|png|txt)\.(exe|scr|bat|cmd|js|vbs|ps1)$", p.name, re.I):
+            findings.append("Double extension pattern may disguise the true file type."); score += 30
+        if size > 50 * 1024 * 1024:
+            findings.append("Large file; verify its source and expected size.")
+        details = {"file_name": p.name, "size_bytes": size, "extension": ext or "(none)", "sha256": digest.hexdigest()}
+        if ext in TEXT_EXTS and size <= MAX_TEXT_SIZE:
+            content_report = scan_text(p.read_text(encoding="utf-8", errors="replace"), "File text")
+            if content_report["score"]:
+                findings.extend(content_report["findings"]); score += content_report["score"]
+            details["content_inspection"] = "basic text-pattern inspection"
+        else:
+            findings.append("File content not interpreted; metadata and SHA-256 only were checked.")
+            details["content_inspection"] = "not performed"
+        return report("File", p.name, findings, score, details)
+    except (OSError, ValueError) as exc:
+        return report("File", p.name, [f"Scan error: {exc}"], 0)
+
+class App:
+    def __init__(self, root):
+        self.root, self.last = root, None
+        root.title(APP_NAME + " | Abubakar Shaikh")
+        root.geometry("1000x760"); root.minsize(780, 620)
+        root.configure(bg="#f2f5fa")
+        style = ttk.Style()
+        try: style.theme_use("clam")
+        except tk.TclError: pass
+        style.configure("TNotebook.Tab", padding=(15, 9), font=("Segoe UI", 10, "bold"))
+        header = tk.Frame(root, bg="#142b4a", padx=22, pady=17); header.pack(fill="x")
+        tk.Label(header, text="🛡  PHISHING DETECTION SYSTEM", bg="#142b4a", fg="white", font=("Segoe UI", 20, "bold")).pack(anchor="w")
+        tk.Label(header, text="Email • URL • Suspicious Message • File • Risk Analysis • Reports", bg="#142b4a", fg="#dce8f6").pack(anchor="w", pady=(5,0))
+        self.tabs = ttk.Notebook(root); self.tabs.pack(fill="both", expand=True, padx=14, pady=14)
+        self.add_text_tab("Email Scanner", "Paste full email headers and body when available.", "email")
+        self.add_text_tab("URL Scanner", "Paste a URL. The app checks its structure without visiting it.", "url")
+        self.add_text_tab("Message Scanner", "Paste suspicious SMS, chat, or other text.", "message")
+        self.file_tab = tk.Frame(self.tabs, bg="white", padx=16, pady=16); self.tabs.add(self.file_tab, text="File Scanner")
+        tk.Label(self.file_tab, text="Read-only file inspection: name, extension, size, SHA-256 and basic text checks.", bg="white", wraplength=850).pack(anchor="w", pady=(0,10))
+        tk.Button(self.file_tab, text="Choose File and Scan", command=self.choose_file, bg="#1769aa", fg="white", relief="flat", padx=14, pady=8).pack(anchor="w")
+        self.file_out = self.make_output(self.file_tab)
+        self.report_tab = tk.Frame(self.tabs, bg="white", padx=16, pady=16); self.tabs.add(self.report_tab, text="Reports & About")
+        tk.Label(self.report_tab, text="Export the latest scan report as JSON. This application uses local heuristic checks, not a live antivirus or threat-intelligence service.", bg="white", wraplength=850, justify="left").pack(anchor="w", pady=(0,12))
+        tk.Button(self.report_tab, text="Export Last Report (JSON)", command=self.export, bg="#1769aa", fg="white", relief="flat", padx=14, pady=8).pack(anchor="w")
+        self.report_out = self.make_output(self.report_tab)
+        tk.Label(root, text="Defensive educational tool • Does not visit URLs, execute files, or upload scan content", bg="#f2f5fa", fg="#52657d").pack(pady=(0,9))
+
+    def make_output(self, parent):
+        out = tk.Text(parent, height=13, wrap="word", bg="#f6f8fb", font=("Segoe UI", 10), padx=10, pady=8, state="disabled")
+        out.pack(fill="both", expand=True, pady=10)
+        return out
+
+    def add_text_tab(self, title, hint, kind):
+        tab = tk.Frame(self.tabs, bg="white", padx=16, pady=16); self.tabs.add(tab, text=title)
+        tk.Label(tab, text=hint, bg="white", fg="#33465d", wraplength=850).pack(anchor="w")
+        entry = tk.Text(tab, height=12, wrap="word", font=("Consolas", 10)); entry.pack(fill="both", expand=True, pady=10)
+        output = self.make_output(tab)
+        tk.Button(tab, text="Scan Now", command=lambda: self.scan_input(kind, entry, output), bg="#1769aa", fg="white", relief="flat", padx=18, pady=8).pack(anchor="e")
+    def show(self, widget, r):
+        self.last = r
+        lines = [f"{r['scan_type']} SCAN REPORT", "="*50, f"RISK: {r['risk']}    SCORE: {r['score']}/100", f"Subject: {r['subject']}", "", "FINDINGS"]
+        lines += ["• " + x for x in r["findings"]]
+        lines += ["", "RECOMMENDATIONS"] + ["• " + x for x in r["recommendations"]]
+        lines += ["", "DETAILS", json.dumps(r["details"], indent=2), "", "LIMITATIONS", r["limitations"]]
+        widget.configure(state="normal"); widget.delete("1.0", "end"); widget.insert("1.0", "\n".join(lines)); widget.configure(state="disabled")
+        self.report_out.configure(state="normal"); self.report_out.delete("1.0", "end"); self.report_out.insert("1.0", "\n".join(lines)); self.report_out.configure(state="disabled")
+    def scan_input(self, kind, entry, output):
+        value = entry.get("1.0", "end").strip()
+        if not value:
+            messagebox.showinfo("Input required", "Enter content to scan first."); return
+        r = scan_email(value) if kind == "email" else scan_url(value) if kind == "url" else scan_text(value, "Message")
+        self.show(output, r)
+    def choose_file(self):
+        path = filedialog.askopenfilename()
+        if path: self.show(self.file_out, scan_file(path))
+    def export(self):
+        if not self.last:
+            messagebox.showinfo("No report", "Run a scan first."); return
+        path = filedialog.asksaveasfilename(defaultextension=".json", filetypes=[("JSON report","*.json")], initialfile="phishing_scan_report.json")
+        if path:
+            Path(path).write_text(json.dumps(self.last, indent=2, ensure_ascii=False), encoding="utf-8")
+            messagebox.showinfo("Saved", "Report exported successfully.")
+
+if __name__ == "__main__":
+    root = tk.Tk(); App(root); root.mainloop()
